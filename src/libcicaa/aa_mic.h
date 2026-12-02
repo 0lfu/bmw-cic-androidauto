@@ -254,9 +254,18 @@ static void mic_poll(aa_t *a)
 {
     int k;
     speech_tick();
-    for (k = 0; k < 8 && g_mic_on && g_mic_unacked < g_mic_maxun && g_mic_w - g_mic_r >= MIC_CHUNK; k++) {
+    for (k = 0; k < 8 && g_mic_on && g_mic_unacked < g_mic_maxun; k++) {
         static unsigned char p[8 + MIC_CHUNK];
-        unsigned long long ts = mono_us(); unsigned i, r = g_mic_r;
+        unsigned long long ts; unsigned i, w = g_mic_w, r = g_mic_r;
+        /* The phone stopped acking for a while and the capture thread kept writing: the oldest
+           data is stale (and past MIC_RING already overwritten). Keep only the newest chunk
+           instead of sending seconds of old or wrapped audio once the acks come back. */
+        if (w - r > MIC_RING / 2) {
+            if (g_mic_lg) g_mic_lg("mic: backlog %u bytes dropped (phone stopped acking)", w - r - MIC_CHUNK);
+            r = w - MIC_CHUNK;
+        }
+        if (w - r < MIC_CHUNK) break;
+        ts = mono_us();
         for (i = 0; i < 8; i++) p[i] = (unsigned char)(ts >> (56 - 8 * i));
         for (i = 0; i < MIC_CHUNK; i++) p[8 + i] = g_mic_ring[(r + i) % MIC_RING];
         g_mic_r = r + MIC_CHUNK;
