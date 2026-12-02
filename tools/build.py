@@ -47,12 +47,24 @@ class Tool:
         self.env = os.environ.copy()
         self.env.update(QNX_HOST=str(self.host), QNX_TARGET=str(self.target))
         self.env['PATH'] = str(self.bin) + os.pathsep + self.env['PATH']
+        self.warnings = 0           # warnings in our own sources (printed)
+        self.vendor_warnings = 0    # warnings in third-party sources (mbed TLS: counted only)
 
-    def run(self, tool, args):
+    def run(self, tool, args, vendor=False):
         cmd = [str(self.bin / exe(tool))] + [str(a) for a in args]
         for _ in range(10):  # the old cygwin toolchain fails transiently on fork
             r = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
             if r.returncode == 0:
+                # Successful runs used to discard stderr, warnings included: print them.
+                # QNX's own libc.so.2 has no type/size for this libgcc helper: harmless, not ours.
+                err = '\n'.join(l for l in r.stderr.splitlines()
+                                if "`__movstrSI12_i4' are not defined" not in l)
+                n = sum(1 for l in err.splitlines() if 'warning:' in l)
+                if vendor:
+                    self.vendor_warnings += n
+                elif err.strip():
+                    print(err.rstrip())
+                    self.warnings += n
                 return r.stdout + r.stderr
             if not any(k in r.stderr for k in ('fork', 'heap allocated', 'died')):
                 break
@@ -118,10 +130,12 @@ def build_libcicaa(t, b, mbedtls):
             if f.name not in ('net_sockets.c', 'timing.c')]
     srcs += [SRC / 'libcicaa' / (n + '.c') for n in ('aa_core', 'aa_usb_qnx', 'cicaa', 'aa_video', 'aa_video_native')]
     objs = []
+    cfg_time = (SRC / 'libcicaa/cicaa_config.h').stat().st_mtime   # config change -> rebuild mbed TLS
     for f in srcs:
         o = obj / (f.stem + '.o')
-        if not o.exists() or o.stat().st_mtime < f.stat().st_mtime or f in patched.values() or f.parent.name == 'libcicaa':
-            t.run('ntosh-gcc-3.3.5', flags + ['-c', f, '-o', o])
+        if (not o.exists() or o.stat().st_mtime < max(f.stat().st_mtime, cfg_time)
+                or f in patched.values() or f.parent.name == 'libcicaa'):
+            t.run('ntosh-gcc-3.3.5', flags + ['-c', f, '-o', o], vendor=f.parent.name != 'libcicaa')
         objs.append(o)
     lib = b / 'libcicaa.so'
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-shared', '-Wl,-z,defs', '-Wl,-soname,libcicaa.so', '-o', lib] + objs + ['-lusbdi', '-lasound', '-lc'])
@@ -158,7 +172,7 @@ def build_plugin(t, b):
     stubs = b / 'stubs'
     stubs.mkdir(exist_ok=True)
     o = b / 'AAPlugin.o'
-    t.run('ntosh-g++-3.3.5', ['-m4', '-ml', '-fPIC', '-Os', '-fno-exceptions', '-fno-rtti', '-fcheck-new',
+    t.run('ntosh-g++-3.3.5', ['-m4', '-ml', '-fPIC', '-Os', '-Wall', '-fno-exceptions', '-fno-rtti', '-fcheck-new',
                               '-I' + str(SRC / 'plugin'), '-I' + str(SRC / 'common'),
                               '-c', SRC / 'plugin/AAPlugin.cpp', '-o', o])
     libs = []
@@ -192,6 +206,8 @@ def main():
         'dspload': build_dspload(t, b),
         'AAPlugin.so': build_plugin(t, b),
     }
+    print(f'Compiler warnings: {t.warnings} in our sources'
+          + (f', {t.vendor_warnings} in mbed TLS (not shown)' if t.vendor_warnings else ''))
     usb = out / 'usb'
     if usb.exists():
         shutil.rmtree(usb)

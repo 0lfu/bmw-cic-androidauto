@@ -13,6 +13,10 @@
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_SELF_TEST
+/* GCC 3.3.5 has no __warn_unused_result__ (GCC 3.4+): keep mbed TLS from using it. */
+#if defined(__GNUC__) && (__GNUC__ < 3 || (__GNUC__ == 3 && __GNUC_MINOR__ < 4))
+#define MBEDTLS_CHECK_RETURN
+#endif
 #define MBEDTLS_ERROR_C
 #define MBEDTLS_VERSION_C
 
