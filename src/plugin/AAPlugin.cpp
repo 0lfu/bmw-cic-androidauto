@@ -21,6 +21,9 @@
  *              while AA runs (see onLocation()).
  *  Logging  -> creates/removes /mnt/hbdebug/aap/logs.on. Nothing is written
  *              anywhere unless it is ON; then logs go to /mnt/hbdebug/aap/logs/.
+ *  Language -> button labels and the status line follow the CIC system language
+ *              (RHMI data model mmi.language, 15 languages in ui_text.h, UTF-16 so
+ *              accented letters show); lang.txt ("de", "pl", ...) overrides it.
  *
  * Private HmiMain ABI (fixed addresses) is checked against code signatures before
  * any call; on mismatch nothing is touched. Addresses are written for the E9x build
@@ -59,6 +62,7 @@ public:
     void addHandlerWithMap(unsigned, const Delegate<bool, const Map<unsigned, Variant>&, void, void, void>&);
     void addHandlerWithMap(unsigned, unsigned, const Delegate<bool, const Map<unsigned, Variant>&, void, void, void>&);
     void updateModel(unsigned, const char*);
+    void updateModel(unsigned, const BasicString<unsigned short>&);
     void triggerEvent(unsigned);
 private:
     unsigned int reserved[128];   /* deliberately oversized (native layout >= 268 B) */
@@ -117,6 +121,8 @@ enum {
     ACTION_AUDIO = 189, ACTION_AUTO = 191,
     MODEL_STATUS = 182,            /* connection status text (kept, no label on the page) */
     MODEL_SCREEN = 186,            /* "Screen: <mode>[ | Logs ON]" line */
+    MODEL_BTN_CONNECT = 301, MODEL_BTN_DISCONNECT = 302, MODEL_BTN_ZOOM = 303,   /* button labels */
+    MODEL_BTN_AUDIO = 304, MODEL_BTN_LOGS = 305, MODEL_BTN_AUTO = 306,
     PAGE_MAIN = 10, PAGE_MAIN_FIRST = 11,
     AA_SCREEN = 210, AA_KEYS = 211,
     EVENT_OPEN_AA = 202, EVENT_MAIN = 206
@@ -173,7 +179,70 @@ struct UiGuard {
     UiGuard() : locked(0) { if (g_ui_ready && pthread_self() != g_hmi_tid) { pthread_mutex_lock(g_ui_mtx); locked = 1; } }
     ~UiGuard() { if (locked) pthread_mutex_unlock(g_ui_mtx); }
 };
-static inline void ui(bmw::PluginApp* a, unsigned m, const char* v) { UiGuard g; a->updateModel(m, v ? v : ""); }
+/* HmiMain's updateModel(unsigned, const char*) widens char* as Latin-1 (UTF-8 "Połącz" would
+ * show as "PoÅÄcz"). ui() converts UTF-8 to UTF-16 and calls updateModel(unsigned, const
+ * BasicString<ushort>&), so accented, Greek and Cyrillic letters render with the CIC's own
+ * fonts. The BasicString<ushort> constructor/destructor are looked up with dlsym; without
+ * them (unknown firmware) the text is sent as before, with non-ASCII letters folded. */
+typedef void (*WStrCtorU16)(void*, const unsigned short*);
+typedef void (*WStrDtor)(void*);
+static struct { WStrCtorU16 ctor; WStrDtor dtor; int ok; } g_ws;
+static void utf8_to_u16(const char* s, unsigned short* out, unsigned cap) {
+    unsigned n = 0;
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+    while (p && *p && n + 1 < cap) {
+        unsigned c = *p++;
+        if (c < 0x80u) {
+            out[n++] = (unsigned short)c;
+        } else if ((c & 0xe0u) == 0xc0u && (p[0] & 0xc0u) == 0x80u) {
+            out[n++] = (unsigned short)(((c & 0x1fu) << 6) | (*p++ & 0x3fu));
+        } else if ((c & 0xf0u) == 0xe0u && (p[0] & 0xc0u) == 0x80u && (p[1] & 0xc0u) == 0x80u) {
+            out[n++] = (unsigned short)(((c & 0x0fu) << 12) | ((p[0] & 0x3fu) << 6) | (p[1] & 0x3fu));
+            p += 2;
+        } else {
+            out[n++] = (unsigned short)'?';
+        }
+    }
+    out[n] = 0;
+}
+static char ascii_fold(unsigned cp) {      /* fallback only: Polish letters readable, rest '?' */
+    switch (cp) {
+    case 0x0104: return 'A'; case 0x0105: return 'a';
+    case 0x0106: return 'C'; case 0x0107: return 'c';
+    case 0x0118: return 'E'; case 0x0119: return 'e';
+    case 0x0141: return 'L'; case 0x0142: return 'l';
+    case 0x0143: return 'N'; case 0x0144: return 'n';
+    case 0x00d3: return 'O'; case 0x00f3: return 'o';
+    case 0x015a: return 'S'; case 0x015b: return 's';
+    case 0x0179: case 0x017b: return 'Z';
+    case 0x017a: case 0x017c: return 'z';
+    default: return cp < 0x80u ? (char)cp : '?';
+    }
+}
+static void ui(bmw::PluginApp* a, unsigned m, const char* v) {
+    unsigned short u16[200];
+    utf8_to_u16(v ? v : "", u16, 200);
+    if (g_ws.ok) {
+        unsigned ws[4] = {0, 0, 0, 0};          /* bmw::BasicString<unsigned short> (one pointer) */
+        g_ws.ctor(ws, u16);
+        { UiGuard g; a->updateModel(m, *reinterpret_cast<const bmw::BasicString<unsigned short>*>(ws)); }
+        g_ws.dtor(ws);
+        return;
+    }
+    char asc[200]; unsigned i = 0;
+    for (; u16[i] && i + 1 < sizeof asc; ++i) asc[i] = ascii_fold(u16[i]);
+    asc[i] = 0;
+    UiGuard g; a->updateModel(m, asc);
+}
+static void wstr_init() {
+    void* self = dlopen(0, 2);
+    if (self) {
+        g_ws.ctor = (WStrCtorU16)dlsym(self, "_ZN3bmw11BasicStringItEC1EPKt");
+        g_ws.dtor = (WStrDtor)dlsym(self, "_ZN3bmw11BasicStringItED1Ev");
+        g_ws.ok = (g_ws.ctor && g_ws.dtor) ? 1 : 0;
+    }
+    alog_val("UTF16 WString UI", g_ws.ok);
+}
 static int spawn(void* (*fn)(void*)) {
     int tid = 0; int rc = pthread_create(&tid, 0, fn, 0);
     if (rc == 0) pthread_detach(tid);
@@ -1146,10 +1215,12 @@ static void* aa_poll_thread(void*) {
     return 0;
 }
 static void location_activate(bmw::PluginApp* app);
+static void language_activate(bmw::PluginApp* app);
 static void keys_install();
 static bool onConnect(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
     g_user_off = 0;
+    language_activate(app);
     status_line(app);
     location_activate(app);
     keys_install();
@@ -1193,18 +1264,62 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
  * Refreshed when the page opens (also via a programmed
  * favourite button), on Connect and after every button press. It also re-reads the
  * audio mode for the next display start. */
+/* Menu language: lang.txt ("de", "pl", ... see kUiLangCode) if present, else the CIC system
+ * language (mmi.language, see onLanguage()), else English. lang.txt is read at create. */
+#include "ui_text.h"
+static volatile int g_cic_lang = -1;     /* CIC language number (NCS wert, 18 = Polish) */
+static int g_lang_override = -1;
+static void lang_cfg_load() {
+    char b[8]; int f = open(AAP_LANG_TXT, 0), n = 0;
+    g_lang_override = -1;
+    if (f >= 0) { n = read(f, b, sizeof b); close(f); }
+    const char* p = b;
+    while (n > 0 && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { ++p; --n; }
+    if (n < 2) return;
+    char c0 = (char)(p[0] | 0x20), c1 = (char)(p[1] | 0x20);          /* lower case */
+    for (int i = 0; i < L_COUNT; ++i)
+        if (kUiLangCode[i][0] == c0 && kUiLangCode[i][1] == c1) { g_lang_override = i; return; }
+}
+static int ui_lang() {
+    if (g_lang_override >= 0) return g_lang_override;
+    int c = g_cic_lang;
+    if (c >= 0 && c < (int)sizeof kCicLang && kCicLang[c] >= 0) return kCicLang[c];
+    return L_EN;
+}
+static const char* tr(int lang, int id) {
+    const char* s = kUiText[lang][id];
+    return s ? s : kUiText[L_EN][id];
+}
 static void status_line(bmw::PluginApp* app) {
-    static const char* const kMode[MODE_COUNT] = {"Normal", "Centred", "Left", "Right", "Stretched", "Full screen"};
+    static const unsigned char kMode[MODE_COUNT] = {T_M_NORMAL, T_M_CENTRED, T_M_LEFT, T_M_RIGHT, T_M_STRETCHED, T_M_FULL};
+    int L = ui_lang();
     g_iba_keep_audio = file_exists(AAP_AAUDIO_ON);
-    char b[96]; unsigned n = put_str(b, 0, "Screen: ");
-    n = put_str(b, n, kMode[screen_mode()]);
+    char b[160]; unsigned n = put_str(b, 0, tr(L, T_SCREEN));   /* UTF-8: up to 2 bytes per letter */
+    n = put_str(b, n, ": ");
+    n = put_str(b, n, tr(L, kMode[screen_mode()]));
     n = put_str(b, n, g_iba_keep_audio ? " | AA Audio" : " | BT Audio");
     if (file_exists(AAP_AUTO_ON)) n = put_str(b, n, " | Auto");
-    if (g_logs) n = put_str(b, n, " | Logs ON");
+    if (g_logs) { n = put_str(b, n, " | "); n = put_str(b, n, tr(L, T_LOGS)); n = put_str(b, n, " ON"); }
     b[n] = 0;
     ui(app, MODEL_SCREEN, b);
 }
-static bool onPageFocus(void* obj, const KeyMap&) { status_line(static_cast<bmw::PluginApp*>(obj)); return false; }
+/* Button labels (the XML text= is the English fallback until the first update). */
+static void menu_refresh(bmw::PluginApp* app) {
+    int L = ui_lang();
+    ui(app, MODEL_BTN_CONNECT, tr(L, T_CONNECT));
+    ui(app, MODEL_BTN_DISCONNECT, tr(L, T_DISCONNECT));
+    ui(app, MODEL_BTN_ZOOM, tr(L, T_ZOOM));
+    ui(app, MODEL_BTN_AUDIO, tr(L, T_SWITCH_AUDIO));
+    ui(app, MODEL_BTN_LOGS, tr(L, T_LOGGING));
+    ui(app, MODEL_BTN_AUTO, tr(L, T_AUTOCONNECT));
+    status_line(app);
+}
+static bool onPageFocus(void* obj, const KeyMap&) {
+    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
+    language_activate(app);
+    menu_refresh(app);
+    return false;
+}
 /* Disconnect: ask libcicaa to end the AA session properly (ByeByeRequest). The phone
  * closes AA, the poll thread sees the session end and stops the display. A later
  * Connect works without re-plugging the cable (libcicaa V59/V60). */
@@ -1259,13 +1374,16 @@ static bool onLogs(void* obj, const bmw::Parcel&) {
  * The PluginApp/Parcel/BasicString<ushort> functions are looked up with dlsym, exactly
  * as in the build tested in the car: if a firmware lacks one of them the plugin still
  * loads and only the position forwarding is off. */
-enum { DATA_LOCATION = 230 };
+enum { DATA_LOCATION = 230, DATA_LANGUAGE = 231 };
 typedef void (*AddDataUpdateHandler)(bmw::PluginApp*, unsigned, const Handler&);
 typedef void (*ActivateDataUpdate)(bmw::PluginApp*, unsigned, bool);
 typedef bool (*ReadWString)(const bmw::Parcel*, void*);
+typedef bool (*ReadUInt32)(const bmw::Parcel*, unsigned*);
 typedef void (*WStringFn)(void*);
 typedef const unsigned short* (*WStringCStr)(const void*);
 static struct { ActivateDataUpdate activate; ReadWString read; WStringFn ctor, dtor; WStringCStr c_str; int ok; } g_vd;
+static ReadUInt32 g_lang_read = 0;
+static int g_lang_ok = 0, g_lang_act = 0;
 static unsigned g_gps_n = 0;
 static long g_gps_log_ms = 0;
 static int parse_int(const char** p, int* v) {
@@ -1294,6 +1412,30 @@ static bool onLocation(void*, const bmw::Parcel& parcel) {
     if (g_aa_input && g_aa_busy && g_aa_busy()) g_aa_input(CICAA_IN_LOCATION, lat, lon);
     return true;
 }
+/* RHMI data model mmi.language: the CIC system language as the NCS "wert" number
+ * (ui_text.h kCicLang; 18 = Polish, seen in the car as a UInt32). A wide-string number is
+ * accepted too. Activated when the page opens and on Connect; a change relabels the page. */
+static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
+    unsigned v = 0; int ok = 0;
+    if (g_lang_read && g_lang_read(&parcel, &v)) ok = 1;
+    else if (g_vd.ok) {
+        unsigned ws[4] = {0, 0, 0, 0};
+        char text[16]; unsigned n = 0;
+        g_vd.ctor(ws);
+        const unsigned short* w = g_vd.read(&parcel, ws) ? g_vd.c_str(ws) : 0;
+        for (; w && w[n] && n + 1 < sizeof text; ++n) text[n] = (char)w[n];
+        text[n] = 0;
+        g_vd.dtor(ws);
+        const char* p = text; int iv = 0;
+        if (w && parse_int(&p, &iv) && iv > 0) { v = (unsigned)iv; ok = 1; }
+    }
+    if (ok && (int)v != g_cic_lang) {
+        g_cic_lang = (int)v;
+        alog_val("MMI language", (int)v);
+        if (obj) menu_refresh(static_cast<bmw::PluginApp*>(obj));
+    }
+    return true;
+}
 static void location_init(bmw::PluginApp* app) {
     void* self = dlopen(0, 2);
     AddDataUpdateHandler add = 0;
@@ -1304,16 +1446,29 @@ static void location_init(bmw::PluginApp* app) {
         g_vd.ctor = (WStringFn)dlsym(self, "_ZN3bmw11BasicStringItEC1Ev");
         g_vd.dtor = (WStringFn)dlsym(self, "_ZN3bmw11BasicStringItED1Ev");
         g_vd.c_str = (WStringCStr)dlsym(self, "_ZNK3bmw11BasicStringItE5c_strEv");
+        g_lang_read = (ReadUInt32)dlsym(self, "_ZNK3bmw6Parcel10readUInt32ERj");
     }
     if (add && g_vd.activate && g_vd.read && g_vd.ctor && g_vd.dtor && g_vd.c_str) {
         Handler h; h.object = app; h.stub = &onLocation;
         add(app, DATA_LOCATION, h);
         g_vd.ok = 1;
     }
+    if (add && g_vd.activate && (g_lang_read || g_vd.ok)) {
+        Handler hl; hl.object = app; hl.stub = &onLanguage;
+        add(app, DATA_LANGUAGE, hl);
+        g_lang_ok = 1;
+    }
     alog_val("GPS data update", g_vd.ok);
+    alog_val("MMI language data update", g_lang_ok);
 }
 static void location_activate(bmw::PluginApp* app) {
     if (g_vd.ok) g_vd.activate(app, DATA_LOCATION, true);
+}
+static void language_activate(bmw::PluginApp* app) {
+    if (g_lang_ok && app && !g_lang_act) {
+        g_lang_act = 1;
+        g_vd.activate(app, DATA_LANGUAGE, true);
+    }
 }
 
 /* ======================= steering-wheel / panel skip keys -> phone ======================= */
@@ -1458,6 +1613,8 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     app->addHandlerWithMap(PAGE_MAIN, 1, page);         /* page opened -> fresh status line */
     app->addHandlerWithMap(PAGE_MAIN_FIRST, 1, page);
     location_init(app);
+    wstr_init();
+    lang_cfg_load();
     g_hmi_tid = pthread_self();
     g_ui_ready = (pthread_mutex_init(g_ui_mtx, 0) == 0);
     g_app = app;

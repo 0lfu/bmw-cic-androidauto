@@ -154,7 +154,20 @@ def build_dspload(t, b):
     return out
 
 
+def check_ui_text():
+    """Menu texts are UTF-8 bytes in string literals: refuse a BOM or another encoding."""
+    path = SRC / 'plugin/ui_text.h'
+    data = path.read_bytes()
+    if data.startswith(b'\xef\xbb\xbf'):
+        raise SystemExit(f'{path}: saved with a UTF-8 BOM; save it as UTF-8 without BOM')
+    try:
+        data.decode('utf-8')
+    except UnicodeDecodeError as e:
+        raise SystemExit(f'{path}: not valid UTF-8 ({e}); save it as UTF-8 without BOM')
+
+
 def build_plugin(t, b):
+    check_ui_text()
     stubs = b / 'stubs'
     stubs.mkdir(exist_ok=True)
     o = b / 'AAPlugin.o'
